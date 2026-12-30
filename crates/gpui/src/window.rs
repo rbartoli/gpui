@@ -3929,7 +3929,15 @@ impl Window {
         if self.platform_window.prepare_frame() {
             self.refresh();
         }
-        self.frame_mode = FrameMode::of(&*self.platform_window);
+        // A frame drawn for another reason would reuse cached views drawn in
+        // the old mode, and a move compares against the mode recorded here.
+        // This draw is already the refresh, so the window isn't marked dirty
+        // again: that would count against the next frame in the profiler.
+        let frame_mode = FrameMode::of(&*self.platform_window);
+        if frame_mode != self.frame_mode {
+            self.frame_mode = frame_mode;
+            self.refreshing = true;
+        }
         self.can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
         self.invalidate_entities();
         cx.clear_accessed_entities();
@@ -9612,7 +9620,7 @@ mod tests {
 
     #[gpui::test]
     fn a_move_that_changes_what_the_frame_shows_redraws(cx: &mut TestAppContext) {
-        use crate::{Decorations, DisplayId, MouseMoveEvent, Tiling};
+        use crate::{Decorations, DisplayId, MouseExitEvent, MouseMoveEvent, Tiling};
 
         struct Counter(Rc<Cell<usize>>);
 
@@ -9649,6 +9657,29 @@ mod tests {
                 .simulate_move_under_still_pointer(origin)),
             "the pointer is over another part of the window"
         );
+
+        // A frame can still read the position of a pointer that has left.
+        platform_window.simulate_input(PlatformInput::MouseExited(MouseExitEvent {
+            position: point(px(10.), px(50.)),
+            pressed_button: None,
+            modifiers: Default::default(),
+        }));
+        cx.run_until_parked_with_frame();
+        let origin = origin + point(px(40.), px(0.));
+        assert!(
+            redraws(cx, &mut |_| platform_window
+                .simulate_move_under_still_pointer(origin)),
+            "the pointer outside the window is beside another part of it"
+        );
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(window.mouse_position(), point(px(-30.), px(50.)));
+                assert!(
+                    window.pointer.position().is_none(),
+                    "the pointer is outside"
+                );
+            })
+            .unwrap();
 
         // Windows reports the new display after the move itself.
         let mut origin = origin;
@@ -9701,6 +9732,57 @@ mod tests {
             redraws(cx, &mut |_| platform_window
                 .simulate_maximize_reported_as_move(true)),
             "the window is maximized"
+        );
+    }
+
+    #[gpui::test]
+    fn a_frame_after_an_unannounced_tiling_change_redraws_cached_views(cx: &mut TestAppContext) {
+        use crate::{Decorations, Tiling};
+
+        struct TitleBar(Rc<Cell<Option<Decorations>>>);
+
+        impl Render for TitleBar {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0.set(Some(window.window_decorations()));
+                div().size_full()
+            }
+        }
+
+        struct Root(Entity<TitleBar>);
+
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.0
+                        .clone()
+                        .cached(crate::StyleRefinement::default().size(px(100.))),
+                )
+            }
+        }
+
+        let drawn_with = Rc::new(Cell::new(None));
+        let window = cx.add_window({
+            let drawn_with = drawn_with.clone();
+            move |_, cx| Root(cx.new(|_| TitleBar(drawn_with)))
+        });
+        cx.run_until_parked_with_frame();
+        let platform_window = cx.platform().expect_window(window.into());
+
+        let tiled = Decorations::Client {
+            tiling: Tiling {
+                left: true,
+                ..Tiling::default()
+            },
+        };
+        platform_window.simulate_unannounced_decorations_change(tiled);
+        // Only the root is notified, so the frame would reuse the cached title
+        // bar, and a later move would keep it.
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked_with_frame();
+        assert_eq!(
+            drawn_with.get(),
+            Some(tiled),
+            "the title bar shows the window tiled"
         );
     }
 
