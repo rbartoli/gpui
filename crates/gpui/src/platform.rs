@@ -93,7 +93,7 @@ use anyhow::Result;
 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"))]
 use anyhow::bail;
 use futures::channel::oneshot;
-use gpui_scheduler::{Instant, Runnable, RunnableMeta};
+use gpui_scheduler::{Instant, ParkGuard, Runnable, RunnableMeta};
 use gpui_util::collections::FxHashMap;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use schemars::JsonSchema;
@@ -117,6 +117,20 @@ use std::{
 };
 use strum::EnumIter;
 use uuid::Uuid;
+
+/// Calls the callback in `slot` without borrowing the state, since it can call back
+/// into the platform. Keeps a replacement that was registered during the call.
+/// Returns `None` if there is no callback, or if it is already running.
+fn with_callback<S, F: ?Sized, R>(
+    state: &RefCell<S>,
+    slot: fn(&mut S) -> &mut Option<Box<F>>,
+    call: impl FnOnce(&mut F) -> R,
+) -> Option<R> {
+    let mut callback = slot(&mut state.borrow_mut()).take()?;
+    let result = call(&mut callback);
+    slot(&mut state.borrow_mut()).get_or_insert(callback);
+    Some(result)
+}
 
 /// Whether the platform is presenting a window's frames.
 ///
@@ -158,7 +172,6 @@ impl WindowVisibility {
 /// A change to the connected displays, reported through
 /// [`App::observe_displays`](crate::App::observe_displays).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
 pub enum DisplayEvent {
     /// A display was connected.
     Added(DisplayId),
@@ -188,7 +201,10 @@ bitflags::bitflags! {
 /// Converts a refresh rate in hertz to the time between refreshes, rejecting
 /// the zero, negative, and non-finite rates platforms use to mean "unknown".
 pub fn refresh_interval_from_hz(hertz: f64) -> Option<Duration> {
-    (hertz.is_finite() && hertz > 0.0).then(|| Duration::from_secs_f64(1.0 / hertz))
+    if !hertz.is_finite() || hertz <= 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(1.0 / hertz).ok()
 }
 
 /// Controls whether the application participates in the system's foreground UI.
@@ -471,7 +487,8 @@ pub trait Platform: 'static {
     /// of the OS-wide setting. Pass `None` to clear the override and follow the system
     /// again. The override is reflected by [`Platform::window_appearance`].
     ///
-    /// Supported on macOS and Windows. Other platforms ignore the override.
+    /// Supported on macOS, Windows and the test platform. Other platforms ignore the
+    /// override.
     fn set_window_appearance(&self, _appearance: Option<WindowAppearance>) {}
 
     /// Returns the window button layout configuration when supported.
@@ -650,7 +667,8 @@ pub trait Platform: 'static {
 
     /// Reads the given clipboard, resolving once its contents are available.
     ///
-    /// Most platforms read synchronously and return a ready task. Platforms
+    /// Most platforms read synchronously and return a ready task. Wayland
+    /// transfers the contents from their owner in the background. Platforms
     /// whose clipboard access is inherently asynchronous and permission-gated
     /// (e.g. the browser's async clipboard API) override this method; on those
     /// platforms [`Platform::read_clipboard`] cannot return the clipboard
@@ -1341,7 +1359,6 @@ pub enum TextInputStateChange {
 }
 
 /// The result of [`PlatformWindow::draw`].
-#[non_exhaustive]
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub enum DrawOutcome {
     /// The scene was submitted for presentation.
@@ -1579,7 +1596,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// platform's text input session (e.g. attributes of the hidden editable
     /// element on web). Called only when the configuration changes, because
     /// reconfiguring a live input session can restart the IME connection.
-    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {}
+    ///
+    /// Implement this as an explicit no-op if the platform has no equivalent.
+    fn set_text_input_configuration(&mut self, configuration: TextInputConfiguration);
 
     /// Inform the operating system that the text input state has changed
     fn text_input_state_changed(&self, _change: TextInputStateChange) {}
@@ -1762,9 +1781,6 @@ fn run_blocking(runnable: RunnableVariant) {
 }
 
 #[doc(hidden)]
-pub type TimerResolutionGuard = gpui_util::Deferred<Box<dyn FnOnce() + Send>>;
-
-#[doc(hidden)]
 pub enum TasksIncluded {
     OnlyCompleted,
     CompletedAndRunning,
@@ -1784,17 +1800,7 @@ pub trait PlatformDispatcher: Send + Sync {
         }
     }
 
-    fn dispatch_on_main_thread(&self, runnable: RunnableVariant, priority: Priority);
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant);
-
-    fn dispatch_on_main_thread_when_idle(
-        &self,
-        runnable: RunnableVariant,
-        timeout: Option<Duration>,
-    ) {
-        let _ = timeout;
-        self.dispatch_on_main_thread(runnable, Priority::Low);
-    }
 
     fn idle_time_remaining(&self) -> Option<Duration> {
         None
@@ -1813,8 +1819,8 @@ pub trait PlatformDispatcher: Send + Sync {
         Instant::now()
     }
 
-    fn increase_timer_resolution(&self) -> TimerResolutionGuard {
-        gpui_util::defer(Box::new(|| {}))
+    fn increase_timer_resolution(&self) -> Option<ParkGuard> {
+        None
     }
 }
 
@@ -1857,7 +1863,8 @@ pub trait PlatformTextSystem: Send + Sync {
     }
     /// Returns the selected face for consumers that need outlines, such as SVG text.
     /// Backends that copy or reconstruct font files should reuse the bytes across calls.
-    /// Returns `None` when the platform does not expose the font file.
+    /// Returns `None` when the platform does not expose the font file, or when the file
+    /// stores its glyphs only in formats that OpenType libraries can't read.
     fn font_data(&self, _font_id: FontId) -> Option<FontData> {
         None
     }
@@ -2128,6 +2135,11 @@ pub trait PlatformAtlas {
         DevicePixels(i32::MAX)
     }
 
+    /// Returns the tile for `key`, building and uploading it if it isn't cached.
+    ///
+    /// For [`AtlasTextureKind::Polychrome`] keys, the builder returns BGRA8 pixels with
+    /// straight alpha. The atlas premultiplies them before upload.
+    ///
     /// The builder runs with the atlas mutably borrowed and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
@@ -2171,6 +2183,11 @@ pub trait PlatformAtlas {
 
 #[doc(hidden)]
 pub trait AtlasBackend {
+    /// Allocates a tile and uploads `bytes` to it.
+    ///
+    /// [`AtlasTextureKind::Polychrome`] tiles arrive as BGRA8 with premultiplied alpha.
+    /// Shaders that sample them must scale all four channels by opacity and coverage, and
+    /// blend with a source color factor of one.
     fn insert(
         &mut self,
         kind: AtlasTextureKind,
@@ -2235,6 +2252,17 @@ impl<Backend: Default> Default for AtlasState<Backend> {
     }
 }
 
+// Linear filtering interpolates channels independently. Weight colors by coverage
+// before sampling so transparent texels can't tint their neighbors.
+fn premultiply_bgra(bytes: &mut Cow<'_, [u8]>) {
+    if bytes.chunks_exact(4).all(|pixel| pixel[3] == 255) {
+        return;
+    }
+    for pixel in bytes.to_mut().as_chunks_mut().0 {
+        crate::color::premultiply(pixel);
+    }
+}
+
 impl<Backend: AtlasBackend> AtlasState<Backend> {
     pub fn get_or_insert_with<'a>(
         &mut self,
@@ -2268,13 +2296,16 @@ impl<Backend: AtlasBackend> AtlasState<Backend> {
             Entry::Occupied(entry) => Ok(Some(*entry.get())),
             Entry::Vacant(entry) => {
                 profiling::scope!("new tile");
-                let Some((size, bytes, svg_size)) = build()? else {
+                let Some((size, mut bytes, svg_size)) = build()? else {
                     return Ok(None);
                 };
                 let is_image = matches!(entry.key(), AtlasKey::Image(_));
-                let tile =
-                    self.backend
-                        .insert(entry.key().texture_kind(), is_image, size, &bytes)?;
+                let kind = entry.key().texture_kind();
+                match kind {
+                    AtlasTextureKind::Polychrome => premultiply_bgra(&mut bytes),
+                    AtlasTextureKind::Monochrome | AtlasTextureKind::Subpixel => {}
+                }
+                let tile = self.backend.insert(kind, is_image, size, &bytes)?;
                 Ok(Some(*entry.insert(AtlasEntry { tile, svg_size })))
             }
         }
@@ -3008,6 +3039,10 @@ pub trait InputHandler: 'static {
 /// platform whenever it changes; the platform maps the fields onto its native
 /// input-session attributes (on web, DOM attributes of the hidden editable
 /// element such as `autocorrect` and `enterkeyhint`).
+///
+/// iOS and web apply every field. Wayland passes all but `input_action` to the
+/// input method as hints, which it may ignore. macOS, Windows and X11 have no
+/// equivalent for GPUI's text regions and ignore the configuration.
 ///
 /// The default disables all text assistance and requests no particular action
 /// key presentation.
@@ -4089,7 +4124,7 @@ mod tests {
             refresh_interval_from_hz(120.0),
             Some(Duration::from_secs(1) / 120)
         );
-        for unknown in [0.0, -60.0, f64::NAN, f64::INFINITY] {
+        for unknown in [0.0, -60.0, f64::NAN, f64::INFINITY, 1e-20] {
             assert_eq!(refresh_interval_from_hz(unknown), None);
         }
     }

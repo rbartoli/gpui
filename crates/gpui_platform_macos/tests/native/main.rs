@@ -3,7 +3,9 @@ cfg_select! {
         use gpui_macros::platform_test as test;
         use runner::NativeTest;
         mod driver;
+        mod file_drop;
         mod macos;
+        mod menu;
         mod input;
         #[path = "../../../gpui_platform/tests/native/runner.rs"]
         mod runner;

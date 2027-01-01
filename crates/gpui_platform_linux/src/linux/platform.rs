@@ -8,7 +8,7 @@ use std::{
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use std::{ffi::OsString, fs::File, os::fd::AsFd, time::Duration};
 #[cfg(feature = "wayland")]
-use std::{io::Read as _, os::fd::AsRawFd};
+use std::{io::Read as _, os::fd::AsRawFd, time::Instant};
 
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use anyhow::ensure;
@@ -18,21 +18,19 @@ use ashpd::desktop::{
     Request,
     inhibit::{InhibitFlags, InhibitOptions, InhibitProxy},
 };
-use calloop::{EventLoop, LoopHandle, LoopSignal, channel::Sender};
+use calloop::{EventLoop, LoopHandle, LoopSignal, RegistrationToken, channel::Sender};
 use futures::channel::oneshot;
 use gpui_util::{ResultExt as _, new_std_command};
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use xkbcommon::xkb::{self, Keycode, Keysym, State};
 
-use crate::linux::{
-    Backend, DisplayConnection, LinuxDispatcher, PriorityQueueCalloopReceiver, select_backend,
-};
+use crate::linux::{Backend, DisplayConnection, LinuxDispatcher, select_backend};
 use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, ClipboardKind,
-    CursorStyle, ForegroundExecutor, GraphicalEnvironment, HeadlessWindows, PathPromptOptions,
-    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow,
-    PowerMode, Result, RunnableVariant, Task, WindowAppearance, WindowButtonLayout, WindowParams,
-    WindowingModes, WindowingRequest,
+    ClipboardReadError, Coalesced, CursorStyle, ForegroundExecutor, ForegroundSession,
+    GraphicalEnvironment, HeadlessWindows, PathPromptOptions, Platform, PlatformDisplay,
+    PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, Task,
+    WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
@@ -85,6 +83,7 @@ pub(crate) type LinuxTextSystem = cfg_select! {
 };
 
 pub(crate) struct LinuxCommon {
+    foreground_session: Rc<ForegroundSession<Coalesced>>,
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) text_system: Arc<LinuxTextSystem>,
     pub(crate) appearance: WindowAppearance,
@@ -119,10 +118,11 @@ impl LinuxCommon {
         signal: LoopSignal,
     ) -> (
         Self,
-        PriorityQueueCalloopReceiver<RunnableVariant>,
+        calloop::ping::PingSource,
         calloop::channel::Channel<SystemPowerEvent>,
     ) {
-        let (main_sender, main_receiver) = PriorityQueueCalloopReceiver::new();
+        let (main_ping, main_source) =
+            calloop::ping::make_ping().expect("Failed to create a Ping.");
         let (power_sender, power_receiver) = calloop::channel::channel();
 
         let text_system = Arc::new(cfg_select! {
@@ -132,11 +132,14 @@ impl LinuxCommon {
 
         let callbacks = PlatformHandlers::default();
 
-        let dispatcher = Arc::new(LinuxDispatcher::new(main_sender));
-
-        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let dispatcher = Arc::new(LinuxDispatcher::new());
+        let foreground_session = Rc::new(ForegroundSession::with_wake(dispatcher, move || {
+            main_ping.ping();
+        }));
+        let foreground_executor = foreground_session.executor();
 
         let common = LinuxCommon {
+            foreground_session,
             foreground_executor,
             text_system,
             appearance: WindowAppearance::Light,
@@ -158,7 +161,7 @@ impl LinuxCommon {
             after_runnable: None,
         };
 
-        (common, main_receiver, power_receiver)
+        (common, main_source, power_receiver)
     }
 
     pub(crate) fn start_power_listener(&mut self) {
@@ -180,33 +183,34 @@ impl LinuxCommon {
     pub(crate) fn register_sources(
         common: &Rc<RefCell<Self>>,
         loop_handle: &calloop::LoopHandle<'static, ()>,
-        main_receiver: PriorityQueueCalloopReceiver<RunnableVariant>,
+        main_source: calloop::ping::PingSource,
         power_receiver: calloop::channel::Channel<SystemPowerEvent>,
-    ) -> anyhow::Result<()> {
-        loop_handle
-            .insert_source(main_receiver, {
+    ) -> anyhow::Result<Vec<RegistrationToken>> {
+        let session = common.borrow().foreground_session.clone();
+        let main_token = loop_handle
+            .insert_source(main_source, {
                 let loop_handle = loop_handle.clone();
                 let common = common.clone();
-                move |event, _, _| {
-                    if let calloop::channel::Event::Msg(runnable) = event {
-                        let common = common.clone();
-                        loop_handle.insert_idle(move |_| {
-                            let location = runnable.metadata().location;
-                            let spawned = runnable.metadata().spawned;
-                            gpui::profiler::update_running_task(spawned, location);
-                            runnable.run();
-                            gpui::profiler::save_task_timing();
-
+                move |(), &mut (), _| {
+                    let common = common.clone();
+                    let session = session.clone();
+                    loop_handle.insert_idle(move |_| {
+                        let pending = session.pending_turns();
+                        for _ in 0..pending {
+                            if !session.turn() {
+                                break;
+                            }
                             let after_runnable = common.borrow().after_runnable.clone();
                             if let Some(after_runnable) = after_runnable {
                                 after_runnable();
                             }
-                        });
-                    }
+                        }
+                        session.rearm_or_wake();
+                    });
                 }
             })
             .map_err(|error| anyhow!("failed to register foreground executor: {error}"))?;
-        loop_handle
+        let power_token = loop_handle
             .insert_source(power_receiver, {
                 let common = common.clone();
                 move |event, _, _| {
@@ -216,7 +220,7 @@ impl LinuxCommon {
                 }
             })
             .map_err(|error| anyhow!("failed to register power listener: {error}"))?;
-        Ok(())
+        Ok(vec![main_token, power_token])
     }
 
     /// Runs the app's power callback, without `common` borrowed, since the callback
@@ -290,6 +294,7 @@ pub(crate) struct LinuxPlatform {
     /// The event loop, until `run` takes it.
     event_loop: RefCell<Option<EventLoop<'static, ()>>>,
     loop_handle: LoopHandle<'static, ()>,
+    registrations: Vec<RegistrationToken>,
     connection: RefCell<DisplayConnection>,
     clipboard_image_preferences: RefCell<ClipboardImagePreferences>,
     allowed_modes: WindowingModes,
@@ -337,12 +342,14 @@ impl LinuxPlatform {
         let common = Rc::new(RefCell::new(common));
         let connection = headless_connection(&common);
         let loop_handle = event_loop.handle();
-        LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
-            .expect("failed to register Linux event sources");
+        let registrations =
+            LinuxCommon::register_sources(&common, &loop_handle, main_receiver, power_receiver)
+                .expect("failed to register Linux event sources");
         Self {
             common,
             event_loop: RefCell::new(Some(event_loop)),
             loop_handle,
+            registrations,
             connection: RefCell::new(connection),
             clipboard_image_preferences: RefCell::default(),
             allowed_modes,
@@ -577,6 +584,19 @@ impl Drop for LinuxPlatform {
         self.replace_connection(headless_connection(&self.common));
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
+        for token in std::mem::take(&mut self.registrations) {
+            self.loop_handle.remove(token);
+        }
+        let foreground_session = {
+            let mut common = self.common.borrow_mut();
+            #[cfg(all(target_os = "linux", any(feature = "wayland", feature = "x11")))]
+            common.power_event_listener.take();
+            #[cfg(any(feature = "wayland", feature = "x11"))]
+            common.power_mode_listener.take();
+            common.after_runnable.take();
+            common.foreground_session.clone()
+        };
+        foreground_session.close();
     }
 }
 
@@ -694,7 +714,15 @@ impl Platform for LinuxPlatform {
     }
 
     fn quit(&self) {
-        self.with_common(|common| common.signal.stop());
+        // Queueing on the foreground executor orders `quit` behind foreground tasks spawned
+        // earlier, matching macOS and Windows.
+        let (executor, signal) =
+            self.with_common(|common| (common.foreground_executor.clone(), common.signal.clone()));
+        executor
+            .spawn(async move {
+                signal.stop();
+            })
+            .detach();
     }
 
     fn set_initial_windowing(&self, request: WindowingRequest) {
@@ -1176,6 +1204,15 @@ impl Platform for LinuxPlatform {
             .read_clipboard(kind, &self.clipboard_image_preferences.borrow())
     }
 
+    fn read_clipboard_async(
+        &self,
+        kind: ClipboardKind,
+    ) -> Task<Result<Option<ClipboardItem>, ClipboardReadError>> {
+        self.connection
+            .borrow()
+            .read_clipboard_async(kind, &self.clipboard_image_preferences.borrow())
+    }
+
     fn add_recent_document(&self, _path: &Path) {}
 }
 
@@ -1354,24 +1391,39 @@ pub(super) fn clipboard_image(item: &ClipboardItem) -> Option<&gpui::Image> {
     })
 }
 
+/// How long a whole clipboard or drag and drop read can take, as on X11.
 #[cfg(feature = "wayland")]
 pub(super) const PIPE_READ_TIMEOUT: Duration = Duration::from_secs(4);
 
+/// The most data to accept from another application. This is also the most that GPUI's image
+/// decoder allocates for a still image.
 #[cfg(feature = "wayland")]
-pub(super) fn read_fd_with_timeout(
+pub(super) const MAX_PIPE_READ_BYTES: usize = 512 * 1024 * 1024;
+
+/// Reads `fd` to its end, which has to come before `deadline` and within `max_bytes`.
+///
+/// Another application controls the other end, so progress doesn't extend the deadline.
+#[cfg(feature = "wayland")]
+pub(super) fn read_fd_with_deadline(
     mut fd: filedescriptor::FileDescriptor,
-    timeout: Duration,
+    deadline: Instant,
+    max_bytes: usize,
 ) -> Result<Vec<u8>> {
     fd.set_non_blocking(true)?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
+        // Check this here because `poll` also succeeds without any time left.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!("timed out after reading {} bytes from pipe", buffer.len());
+        }
         let mut poll_fds = [filedescriptor::pollfd {
             fd: fd.as_raw_fd(),
             events: filedescriptor::POLLIN,
             revents: 0,
         }];
-        let ready = match filedescriptor::poll(&mut poll_fds, Some(timeout)) {
+        let ready = match filedescriptor::poll(&mut poll_fds, Some(remaining)) {
             Ok(ready) => ready,
             Err(filedescriptor::Error::Poll(err))
                 if err.kind() == std::io::ErrorKind::Interrupted =>
@@ -1381,10 +1433,13 @@ pub(super) fn read_fd_with_timeout(
             Err(err) => return Err(err.into()),
         };
         if ready == 0 {
-            anyhow::bail!("timed out waiting for data on pipe after {timeout:?}");
+            continue;
         }
         match fd.read(&mut chunk) {
             Ok(0) => return Ok(buffer),
+            Ok(len) if len > max_bytes - buffer.len() => {
+                anyhow::bail!("pipe contains more than {max_bytes} bytes");
+            }
             Ok(len) => buffer.extend_from_slice(&chunk[..len]),
             Err(err)
                 if err.kind() == std::io::ErrorKind::WouldBlock
@@ -2057,10 +2112,14 @@ mod tests {
     }
 
     #[cfg(feature = "wayland")]
-    mod read_fd_with_timeout {
-        use super::super::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
+    mod read_fd_with_deadline {
+        use super::super::{MAX_PIPE_READ_BYTES, PIPE_READ_TIMEOUT, read_fd_with_deadline};
         use std::io::Write as _;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
+
+        fn read(fd: filedescriptor::FileDescriptor, timeout: Duration) -> anyhow::Result<Vec<u8>> {
+            read_fd_with_deadline(fd, Instant::now() + timeout, MAX_PIPE_READ_BYTES)
+        }
 
         #[test]
         fn reads_data_written_before_close() {
@@ -2068,7 +2127,7 @@ mod tests {
             pipe.write.write_all(b"hello clipboard").unwrap();
             drop(pipe.write);
 
-            let bytes = read_fd_with_timeout(pipe.read, PIPE_READ_TIMEOUT).unwrap();
+            let bytes = read(pipe.read, PIPE_READ_TIMEOUT).unwrap();
             assert_eq!(bytes, b"hello clipboard");
         }
 
@@ -2077,7 +2136,7 @@ mod tests {
             let pipe = filedescriptor::Pipe::new().unwrap();
             drop(pipe.write);
 
-            let bytes = read_fd_with_timeout(pipe.read, PIPE_READ_TIMEOUT).unwrap();
+            let bytes = read(pipe.read, PIPE_READ_TIMEOUT).unwrap();
             assert!(bytes.is_empty());
         }
 
@@ -2086,7 +2145,7 @@ mod tests {
             let pipe = filedescriptor::Pipe::new().unwrap();
             let _open_writer = pipe.write;
 
-            let err = read_fd_with_timeout(pipe.read, Duration::from_millis(50)).unwrap_err();
+            let err = read(pipe.read, Duration::from_millis(50)).unwrap_err();
             assert!(
                 err.to_string().contains("timed out"),
                 "unexpected error: {err}"
@@ -2099,7 +2158,7 @@ mod tests {
             pipe.write.write_all(b"partial").unwrap();
             let _open_writer = pipe.write;
 
-            let err = read_fd_with_timeout(pipe.read, Duration::from_millis(50)).unwrap_err();
+            let err = read(pipe.read, Duration::from_millis(50)).unwrap_err();
             assert!(
                 err.to_string().contains("timed out"),
                 "unexpected error: {err}"
@@ -2107,26 +2166,35 @@ mod tests {
         }
 
         #[test]
-        fn slow_writer_resets_deadline_between_chunks() {
+        fn times_out_while_writer_keeps_writing() {
             let pipe = filedescriptor::Pipe::new().unwrap();
-            let chunks = 12;
-            let gap = Duration::from_millis(40);
-            let timeout = Duration::from_millis(400);
-
+            // Writes until the reader gives up and closes its end.
             let writer = std::thread::spawn({
                 let mut write = pipe.write;
-                move || {
-                    for _ in 0..chunks {
-                        std::thread::sleep(gap);
-                        write.write_all(&[b'x'; 1000]).unwrap();
-                    }
-                }
+                move || while write.write_all(b"x").is_ok() {}
             });
-            // The total transfer (~480ms) exceeds the timeout; this only
-            // passes because the timeout is re-armed per chunk.
-            let bytes = read_fd_with_timeout(pipe.read, timeout).unwrap();
+
+            // The limit only ends a failing test.
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let err = read_fd_with_deadline(pipe.read, deadline, 10 << 20).unwrap_err();
             writer.join().unwrap();
-            assert_eq!(bytes, vec![b'x'; 1000 * chunks]);
+            assert!(
+                err.to_string().contains("timed out"),
+                "unexpected error: {err}"
+            );
+        }
+
+        #[test]
+        fn accepts_no_more_than_the_limit() {
+            for (len, accepted) in [(10_000, true), (10_001, false)] {
+                let mut pipe = filedescriptor::Pipe::new().unwrap();
+                pipe.write.write_all(&vec![b'x'; len]).unwrap();
+                drop(pipe.write);
+
+                let deadline = Instant::now() + PIPE_READ_TIMEOUT;
+                let result = read_fd_with_deadline(pipe.read, deadline, 10_000);
+                assert_eq!(result.is_ok(), accepted, "{len} bytes: {result:?}");
+            }
         }
 
         #[test]
@@ -2140,7 +2208,7 @@ mod tests {
                 let payload = payload.clone();
                 move || write.write_all(&payload).unwrap()
             });
-            let bytes = read_fd_with_timeout(pipe.read, PIPE_READ_TIMEOUT).unwrap();
+            let bytes = read(pipe.read, PIPE_READ_TIMEOUT).unwrap();
             writer.join().unwrap();
             assert_eq!(bytes, payload);
         }

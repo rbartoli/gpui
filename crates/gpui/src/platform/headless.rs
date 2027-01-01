@@ -8,8 +8,9 @@ use crate::{
     Bounds, Capslock, DispatchEventResult, DisplayId, DrawOutcome, ForegroundExecutor,
     FrameRequestSource, GpuSpecs, HeadlessAtlas, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, Scene, Size, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowParams, WindowVisibility,
+    RequestFrameOptions, Scene, Size, TextInputConfiguration, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowParams, WindowVisibility,
+    platform::with_callback,
 };
 use futures::channel::oneshot;
 use gpui_scheduler::Instant;
@@ -92,21 +93,6 @@ struct HeadlessWindowState {
     on_request_frame: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     on_resize: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     on_moved: Option<Box<dyn FnMut()>>,
-}
-
-type CallbackSlot<F> = fn(&mut HeadlessWindowState) -> &mut Option<Box<F>>;
-
-/// Runs a callback without borrowing the state, since it can call back into the window.
-fn with_callback<F: ?Sized>(
-    state: &RefCell<HeadlessWindowState>,
-    slot: CallbackSlot<F>,
-    call: impl FnOnce(&mut F),
-) {
-    let callback = slot(&mut state.borrow_mut()).take();
-    if let Some(mut callback) = callback {
-        call(&mut callback);
-        slot(&mut state.borrow_mut()).get_or_insert(callback);
-    }
 }
 
 /// Delivers one frame, no sooner than [`FRAME_INTERVAL`] after the last. Does nothing if a frame
@@ -281,6 +267,8 @@ impl PlatformWindow for HeadlessWindow {
     fn take_input_handler(&mut self) -> Option<PlatformInputHandler> {
         self.state.borrow_mut().input_handler.take()
     }
+
+    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {}
 
     fn prompt(
         &self,

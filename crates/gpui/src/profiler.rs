@@ -111,7 +111,7 @@ impl std::fmt::Debug for TaskTiming {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskTiming")
             .field("location", &self.location)
-            .field("since_spawned", &self.spawned.0.elapsed())
+            .field("since_spawned", &self.spawned.instant().elapsed())
             .field("last_poll_duration", &self.poll_duration())
             .field("total_runtime", &self.since_spawn())
             .finish()
@@ -140,7 +140,7 @@ impl TaskTiming {
         let now = Instant::now();
         Self {
             location: std::panic::Location::caller(),
-            spawned: SpawnTime(now),
+            spawned: SpawnTime::new(now),
             start: now,
             end: YieldTime(now),
         }
@@ -153,7 +153,7 @@ impl TaskTiming {
 
     #[inline(always)]
     fn since_spawn(&self) -> Duration {
-        self.end.0 - self.spawned.0
+        self.end.0 - self.spawned.instant()
     }
 }
 
@@ -469,7 +469,7 @@ impl std::fmt::Display for TaskStatistics {
                 "{:<20} - {}:{}\n",
                 format!("{:?}", timing.poll_duration()),
                 timing.location.file(),
-                timing.location.column()
+                timing.location.line()
             ))?;
         }
         f.write_str("Tasks that ran the longest\n")?;
@@ -478,7 +478,7 @@ impl std::fmt::Display for TaskStatistics {
                 "{:<20} - {}:{}\n",
                 format!("{:?}", timing.since_spawn()),
                 timing.location.file(),
-                timing.location.column()
+                timing.location.line()
             ))?;
         }
         Ok(())
@@ -516,14 +516,14 @@ impl TaskStatistics {
             let to_replace = self
                 .longest_poll_times
                 .iter()
-                .position_min_by_key(|task| task.since_spawn())
+                .position_min_by_key(|task| task.poll_duration())
                 .expect("guarded by the comparison with nth_longest_yield_time");
             self.longest_poll_times[to_replace] = task;
 
             self.poll_time_to_beat = self
                 .longest_poll_times
                 .iter()
-                .map(|task| task.since_spawn())
+                .map(|task| task.poll_duration())
                 .min()
                 .expect("never empty");
         }
@@ -723,7 +723,9 @@ impl Drop for ThreadTimings {
 
 #[doc(hidden)]
 /// Records that the task spawned at `spawned` from `location` started a poll.
-/// Called by the platform dispatchers, whose clock is the system clock.
+/// Called by [`ForegroundSession`](crate::ForegroundSession) for each foreground
+/// turn and by the platform dispatchers for the tasks they run themselves. The
+/// clock of both is the system clock.
 pub fn update_running_task(spawned: SpawnTime, location: &'static std::panic::Location<'_>) {
     update_running_task_at(spawned, location, Instant::now());
 }
@@ -746,8 +748,8 @@ pub(crate) fn update_running_task_at(
 pub(crate) fn profile_blocking_task(metadata: &crate::RunnableMeta) -> impl Drop + use<> {
     THREAD_TIMINGS.with(|timings| {
         timings.lock().start_task(ActiveTiming {
-            spawned: metadata.spawned,
-            location: metadata.location,
+            spawned: metadata.spawned(),
+            location: metadata.location(),
             kind: TaskKind::Blocking,
             start: Instant::now(),
         });
@@ -760,8 +762,8 @@ pub(crate) fn profile_blocking_task(metadata: &crate::RunnableMeta) -> impl Drop
 }
 
 #[doc(hidden)]
-/// Records that the poll begun with [`update_running_task`] yielded. Called by
-/// the platform dispatchers, whose clock is the system clock.
+/// Records that the poll begun with [`update_running_task`] yielded. Its
+/// callers are the same, and so is their clock.
 pub fn save_task_timing() {
     save_task_timing_at(Instant::now());
 }
@@ -1801,8 +1803,9 @@ mod tests {
     #[test]
     #[cfg(not(target_family = "wasm"))]
     fn spawn_blocking_preserves_kind_and_caller() {
-        let foreground = crate::ForegroundExecutor::new(Arc::new(crate::ThreadedDispatcher::new()));
-        let background = foreground.background_executor();
+        let dispatcher = Arc::new(crate::ThreadedDispatcher::new());
+        let session = dispatcher.foreground_session();
+        let background = session.executor().background_executor();
         let line = line!() + 2;
         let task = background
             .spawn_blocking(|| THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap()));
@@ -1810,6 +1813,49 @@ mod tests {
         assert_eq!(running.kind, TaskKind::Blocking);
         assert_eq!(running.location.file(), file!());
         assert_eq!(running.location.line(), line);
+    }
+
+    #[test]
+    fn profiler_retains_the_five_longest_polls() {
+        let mut timings = ThreadTimings::new(None, std::thread::current().id());
+        let mut start = Instant::now() + Duration::from_millis(500);
+        let location = std::panic::Location::caller();
+        // The task with the shortest poll was waiting the longest before polling.
+        for (wait, poll) in [(500, 1), (400, 2), (300, 3), (200, 4), (100, 5), (0, 6)] {
+            let spawned = start - Duration::from_millis(wait);
+            timings.update_running_task(SpawnTime::new(spawned), location, start);
+            start += Duration::from_millis(poll);
+            timings.save_task_timing(YieldTime(start));
+        }
+        let mut polls = timings.stats.longest_poll_times.map(|t| t.poll_duration());
+        polls.sort_unstable();
+        assert_eq!(polls, [2, 3, 4, 5, 6].map(Duration::from_millis));
+        let source = format!("{}:{}", location.file(), location.line());
+        let report = timings.stats.to_string();
+        assert_eq!(
+            report
+                .lines()
+                .filter(|line| line.ends_with(&source))
+                .count(),
+            10
+        );
+    }
+
+    #[test]
+    fn profiler_retains_the_five_longest_actions() {
+        let mut stats = ActionStatistics::default();
+        let mut start = Instant::now();
+        for ms in [100, 1, 4, 3, 2, 5, 110] {
+            stats.update_running_action("example", start);
+            start += Duration::from_millis(ms);
+            stats.save_action_timing(start);
+        }
+        let durations = stats
+            .longest_runtimes(false)
+            .map(|action| action.runtime())
+            .sorted()
+            .collect_vec();
+        assert_eq!(durations, [3, 4, 5, 100, 110].map(Duration::from_millis));
     }
 
     #[test]
@@ -1822,7 +1868,7 @@ mod tests {
             let start = Instant::now() - Duration::from_secs(1);
             let timing = ActiveTiming {
                 location: std::panic::Location::caller(),
-                spawned: SpawnTime(start),
+                spawned: SpawnTime::new(start),
                 start,
                 kind,
             };
@@ -1862,20 +1908,22 @@ mod tests {
         let _guard = TraceTestGuard::new();
         let _trace = trace_scope();
         let dispatcher = Arc::new(crate::ThreadedDispatcher::new());
-        let foreground = crate::ForegroundExecutor::new(dispatcher.clone());
+        let session = std::rc::Rc::new(dispatcher.foreground_session());
+        let foreground = session.executor();
         let nested = dispatcher.clone();
+        let nested_session = session.clone();
         let foreground_inside = foreground.clone();
         foreground
             .spawn(async move {
                 let outer = THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap());
                 foreground_inside.spawn(async {}).detach();
-                assert!(nested.run_ready_main_tasks());
+                assert!(nested.run_ready_main_tasks(&nested_session));
                 let resumed = THREAD_TIMINGS.with(|timings| timings.lock().running.unwrap());
                 assert_eq!(resumed.location, outer.location);
                 assert_eq!(resumed.start, outer.start);
             })
             .detach();
-        dispatcher.run_until_idle();
+        dispatcher.run_until_idle(&session);
 
         let snapshot = get_current_thread_task_timings(TasksIncluded::CompletedAndRunning);
         let [inner, outer] = snapshot.timings.as_slice() else {

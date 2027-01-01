@@ -21,6 +21,9 @@ enum Scenario {
     ExplicitQuit,
     PanicWithOpenWindows,
     Headless,
+    HeadlessForeground,
+    BusyQuit,
+    BackgroundAwaiters,
 }
 
 impl Scenario {
@@ -31,6 +34,11 @@ impl Scenario {
             Self::ExplicitQuit => "explicit_quit_allows_reopening_after_last_close",
             Self::PanicWithOpenWindows => "panic_with_open_windows_exits_with_its_status",
             Self::Headless => "headless_windows_draw_and_resize",
+            Self::HeadlessForeground => {
+                "foreground_tasks_run_for_off_thread_wakes_bursts_and_idle_work"
+            }
+            Self::BusyQuit => "quit_takes_effect_while_a_task_keeps_yielding",
+            Self::BackgroundAwaiters => "quit_leaves_awaiters_of_foreground_tasks_pending",
         }
     }
 }
@@ -42,6 +50,9 @@ pub(crate) fn run() {
         Scenario::ExplicitQuit,
         Scenario::PanicWithOpenWindows,
         Scenario::Headless,
+        Scenario::HeadlessForeground,
+        Scenario::BusyQuit,
+        Scenario::BackgroundAwaiters,
     ];
     if let Some(name) = env::var_os(CHILD) {
         let scenario = scenarios
@@ -50,6 +61,9 @@ pub(crate) fn run() {
             .expect("unknown scenario");
         let mode = match scenario {
             Scenario::Headless => return crate::headless::run_child(COMPLETED),
+            Scenario::HeadlessForeground => return crate::foreground::run_child(COMPLETED),
+            Scenario::BusyQuit => return crate::busy_quit::run_child(COMPLETED),
+            Scenario::BackgroundAwaiters => return crate::awaiters::run_child(COMPLETED),
             Scenario::LastWindowClosed => QuitMode::LastWindowClosed,
             Scenario::QuitWithOpenWindows
             | Scenario::ExplicitQuit
@@ -72,7 +86,10 @@ pub(crate) fn run() {
                 async_io::block_on(run_child(scenario))
             })
             .with_ignored_flag(match scenario {
-                Scenario::Headless => false,
+                Scenario::Headless
+                | Scenario::HeadlessForeground
+                | Scenario::BusyQuit
+                | Scenario::BackgroundAwaiters => false,
                 Scenario::QuitWithOpenWindows
                 | Scenario::LastWindowClosed
                 | Scenario::ExplicitQuit => desktop::skip_without_display(),
@@ -116,7 +133,10 @@ async fn run_child(scenario: Scenario) -> Result<(), Failed> {
         Scenario::QuitWithOpenWindows
         | Scenario::LastWindowClosed
         | Scenario::ExplicitQuit
-        | Scenario::Headless => (0, 1),
+        | Scenario::Headless
+        | Scenario::HeadlessForeground
+        | Scenario::BusyQuit
+        | Scenario::BackgroundAwaiters => (0, 1),
     };
     if output.status.code() != Some(code) || completions != expected {
         return Err(format!(
@@ -177,7 +197,12 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
         }
         Scenario::QuitWithOpenWindows => (open(cx, hidden()).await, 2),
         Scenario::PanicWithOpenWindows => (open(cx, popup).await, 2),
-        Scenario::Headless => unreachable!("runs in its own application"),
+        Scenario::Headless
+        | Scenario::HeadlessForeground
+        | Scenario::BusyQuit
+        | Scenario::BackgroundAwaiters => {
+            unreachable!("runs in its own application")
+        }
     };
     if !matches!(scenario, Scenario::QuitWithOpenWindows) {
         // Callbacks run before presentation. Keep the surviving or reopened
@@ -235,7 +260,12 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
             // The panic takes the window being updated with it, and leaves the other
             // for the application to drop.
             Scenario::PanicWithOpenWindows => panic!("{PANIC}"),
-            Scenario::Headless => unreachable!("runs in its own application"),
+            Scenario::Headless
+            | Scenario::HeadlessForeground
+            | Scenario::BusyQuit
+            | Scenario::BackgroundAwaiters => {
+                unreachable!("runs in its own application")
+            }
         })
         .unwrap();
 }

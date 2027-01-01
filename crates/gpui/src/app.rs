@@ -73,13 +73,14 @@ use crate::{
     Action, ActionBuildError, ActivityGuard, AnyView, AnyWindowHandle, AppContext,
     AppLifecyclePhase, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem,
     ClipboardKind, ClipboardReadError, DispatchPhase, DisplayChanges, DisplayEvent, DisplayId,
-    EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext, Keymap,
-    Keystroke, LayoutId, Menu, MenuItem, MissingGlyph, PathPromptOptions, Pixels, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PowerMode, Priority,
-    PromptButton, PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle,
-    Reservation, SharedString, Subscription, SvgRenderer, SystemNotification,
-    SystemNotificationResponse, Task, TextRenderingMode, TextSystem, ThermalState, WeakFocusHandle,
-    Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId, WindowingRequest,
+    EventEmitter, FocusHandle, FocusId, ForegroundExecutor, Global, KeyBinding, KeyContext,
+    KeySequencePrecedence, Keymap, Keystroke, LayoutId, Menu, MenuItem, MissingGlyph,
+    PathPromptOptions, Pixels, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, Point, PowerMode, Priority, PromptButton, PromptHandle, PromptLevel,
+    Render, RenderImage, RenderablePromptHandle, Reservation, SharedString, Subscription,
+    SvgRenderer, SystemNotification, SystemNotificationResponse, Task, TextRenderingMode,
+    TextSystem, ThermalState, WeakFocusHandle, Window, WindowAppearance, WindowButtonLayout,
+    WindowHandle, WindowId, WindowingRequest,
     action::ActionRegistry,
     arena::{Arena, ArenaBox},
     colors::{Colors, GlobalColors},
@@ -2002,7 +2003,10 @@ impl App {
     /// Prefer this over [`App::read_clipboard`] in code that can await:
     /// on platforms where clipboard access is asynchronous and
     /// permission-gated (e.g. web), the synchronous read always returns
-    /// `None` while this method performs a real read.
+    /// `None` while this method performs a real read. On Wayland, the
+    /// synchronous read blocks the UI for up to four seconds if the
+    /// application that owns the clipboard doesn't respond, while this method
+    /// waits in the background.
     pub fn read_clipboard_async(
         &self,
         kind: ClipboardKind,
@@ -2756,7 +2760,9 @@ impl App {
             let callback = self.missing_glyph_callback.clone();
             self.spawn(async move |cx| {
                 while let Ok(missing_glyphs) = receiver.recv().await {
-                    cx.update(|cx| callback.invoke(&missing_glyphs, cx));
+                    // The app can be released before the last report arrives.
+                    cx.try_update(|cx| callback.invoke(&missing_glyphs, cx))
+                        .ok();
                 }
             })
             .detach();
@@ -2985,6 +2991,15 @@ impl App {
     /// Clear all key bindings in the app.
     pub fn clear_key_bindings(&mut self) {
         self.keymap.borrow_mut().clear();
+        self.pending_effects.push_back(Effect::RefreshWindows);
+    }
+
+    /// Sets how the app decides whether to wait for a longer key binding when the keystrokes so
+    /// far also match a shorter one. Clearing the key bindings keeps this setting.
+    pub fn set_key_sequence_precedence(&mut self, precedence: KeySequencePrecedence) {
+        self.keymap
+            .borrow_mut()
+            .set_key_sequence_precedence(precedence);
         self.pending_effects.push_back(Effect::RefreshWindows);
     }
 
@@ -4187,6 +4202,25 @@ mod test {
     }
 
     #[gpui::test]
+    fn setting_key_sequence_precedence_refreshes_windows(cx: &mut TestAppContext) {
+        let render_count = Rc::new(Cell::new(0));
+        cx.add_window({
+            let render_count = render_count.clone();
+            move |_, _| RenderCounter(render_count)
+        });
+        cx.run_frame();
+        cx.run_frame();
+        let render_count_before_change = render_count.get();
+
+        // Shown shortcuts depend on it.
+        cx.update(|cx| {
+            cx.set_key_sequence_precedence(crate::KeySequencePrecedence::DeepestThenLatest)
+        });
+        cx.run_frame();
+        assert_eq!(render_count.get(), render_count_before_change + 1);
+    }
+
+    #[gpui::test]
     fn missing_glyph_callbacks_follow_subscription_lifetime(cx: &mut TestAppContext) {
         let observed = Rc::new(RefCell::new(Vec::new()));
         let subscription = cx.update(|cx| {
@@ -4318,7 +4352,7 @@ mod test {
         let arguments = vec![OsString::from("--user-data-dir"), user_data_dir];
         let restart_path = PathBuf::from("updated-app");
         let runtime = crate::test::new_runtime(0);
-        let platform = crate::platform::TestPlatform::new(runtime.scheduler().foreground().into());
+        let platform = crate::platform::TestPlatform::new(runtime.driver().foreground().into());
         let app = crate::Application::with_platform(platform.clone())
             .with_restart_arguments(arguments.clone())
             .run_embedded(|_| {});
@@ -4340,7 +4374,7 @@ mod test {
     #[test]
     fn test_restart_arguments_can_be_set_after_launch() {
         let runtime = crate::test::new_runtime(0);
-        let platform = crate::platform::TestPlatform::new(runtime.scheduler().foreground().into());
+        let platform = crate::platform::TestPlatform::new(runtime.driver().foreground().into());
         let app = crate::Application::with_platform(platform.clone())
             .with_restart_arguments(vec![OsString::from("--launch-argument")])
             .run_embedded(|_| {});
@@ -4357,6 +4391,21 @@ mod test {
             .unwrap()
             .expect("restart was not requested");
         assert_eq!(restart_arguments, arguments);
+    }
+
+    #[gpui::test]
+    fn missing_glyphs_reported_as_the_app_is_released_are_skipped(cx: &mut TestAppContext) {
+        let platform = crate::platform::TestPlatform::new(cx.foreground_executor().clone());
+        let app = crate::Application::with_platform(platform).run_embedded(|_| {});
+        app.update(|cx| {
+            cx.on_missing_glyphs(|_, _| panic!("the app was released"))
+                .detach();
+        });
+        cx.run_until_parked();
+        app.text_system()
+            .report_missing_glyphs_in_test(vec![missing_glyph("late")]);
+        drop(app);
+        cx.run_until_parked();
     }
 
     fn missing_glyph(grapheme: &'static str) -> MissingGlyph {

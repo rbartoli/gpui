@@ -378,9 +378,29 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
-        let lock = self.0.read();
-        let loaded = lock.loaded_font(font_id);
+        let mut state = self.0.write();
+        let loaded = state.loaded_font(font_id);
         let metrics = loaded.font.as_swash().metrics(&loaded.coords);
+        let bounding_box = match loaded.font.metrics().bounds {
+            Some(b) if b.x_min < b.x_max && b.y_min < b.y_max => {
+                Bounds::from_corners(point(b.x_min, b.y_min), point(b.x_max, b.y_max))
+            }
+            Some(_) | None => Bounds {
+                origin: point(0., -metrics.descent),
+                size: size(metrics.max_width, metrics.ascent + metrics.descent),
+            },
+        };
+        // OS/2 tables before version 2 have no cap or x height, and swash reports 0. OpenType
+        // defines them as the heights of "H" and "x", so measure those instead.
+        let mut height_of = |declared: f32, ch| {
+            if declared == 0. {
+                state.outline_top(font_id, ch).unwrap_or(0.)
+            } else {
+                declared
+            }
+        };
+        let cap_height = height_of(metrics.cap_height, 'H');
+        let x_height = height_of(metrics.x_height, 'x');
 
         FontMetrics {
             units_per_em: metrics.units_per_em as u32,
@@ -389,17 +409,9 @@ impl PlatformTextSystem for CosmicTextSystem {
             line_gap: metrics.leading,
             underline_position: metrics.underline_offset,
             underline_thickness: metrics.stroke_size,
-            cap_height: metrics.cap_height,
-            x_height: metrics.x_height,
-            bounding_box: match loaded.font.metrics().bounds {
-                Some(b) if b.x_min < b.x_max && b.y_min < b.y_max => {
-                    Bounds::from_corners(point(b.x_min, b.y_min), point(b.x_max, b.y_max))
-                }
-                Some(_) | None => Bounds {
-                    origin: point(0., -metrics.descent),
-                    size: size(metrics.max_width, metrics.ascent + metrics.descent),
-                },
-            },
+            cap_height,
+            x_height,
+            bounding_box,
         }
     }
 
@@ -461,7 +473,14 @@ impl PlatformTextSystem for CosmicTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        self.0.write().layout_line(text, font_size, runs)
+        let mut state = self.0.write();
+        let layout = state.layout_line(text, font_size, runs);
+        let report = state.missing_glyph_report(text, runs, &layout);
+        drop(state);
+        if let Some((sink, missing_glyphs)) = report {
+            sink.report(missing_glyphs);
+        }
+        layout
     }
 
     fn recommended_rendering_mode(
@@ -492,6 +511,17 @@ impl CosmicTextSystemState {
 
     fn loaded_font(&self, font_id: FontId) -> &LoadedFont {
         &self.loaded_fonts[font_id.0]
+    }
+
+    fn outline_top(&mut self, font_id: FontId, ch: char) -> Option<f32> {
+        let glyph = u16::try_from(self.glyph_for_char(font_id, ch)?.0).ok()?;
+        let loaded = &self.loaded_fonts[font_id.0];
+        let mut scaler = self
+            .swash_scale_context
+            .builder(loaded.font.as_swash())
+            .normalized_coords(&loaded.coords)
+            .build();
+        Some(scaler.scale_outline(glyph)?.bounds().max.y)
     }
 
     fn font_match_properties(&self, font_id: FontId) -> Option<FontMatchProperties> {
@@ -1172,6 +1202,15 @@ impl CosmicTextSystemState {
         font_size: Pixels,
         font_runs: &[FontRun],
     ) -> LineLayout {
+        // Without a run there may be no loaded font for the glyphs to refer to.
+        if font_runs.is_empty() {
+            return LineLayout {
+                font_size,
+                len: text.len(),
+                ..Default::default()
+            };
+        }
+
         let mut attrs_list = AttrsList::new(&Attrs::new());
         let mut offs = 0;
         let mut max_ascent = 0.0f32;
@@ -1288,18 +1327,6 @@ impl CosmicTextSystemState {
             }
         }
 
-        let missing_glyphs = self.missing_glyph_sink.as_ref().map(|_| {
-            self.missing_glyphs(
-                text,
-                font_runs,
-                layout
-                    .glyphs
-                    .iter()
-                    .filter(|glyph| glyph.glyph_id == 0)
-                    .map(|glyph| glyph.start),
-            )
-        });
-
         let mut runs: Vec<ShapedRun> = Vec::new();
         for glyph in &layout.glyphs {
             let mut font_id = FontId(glyph.metadata);
@@ -1346,10 +1373,6 @@ impl CosmicTextSystemState {
             }
         }
 
-        if let Some((sink, missing_glyphs)) = self.missing_glyph_sink.as_ref().zip(missing_glyphs) {
-            sink.report(missing_glyphs);
-        }
-
         let (ascent, descent) = if max_ascent > 0.0 || max_descent > 0.0 {
             (max_ascent, max_descent)
         } else {
@@ -1364,6 +1387,25 @@ impl CosmicTextSystemState {
             runs,
             len: text.len(),
         }
+    }
+
+    /// The graphemes of `layout` that no font covers, which are shaped as the `.notdef` glyph, and
+    /// the sink to report them to after unlocking this state. `None` if there is nothing to report.
+    fn missing_glyph_report(
+        &self,
+        text: &str,
+        font_runs: &[FontRun],
+        layout: &LineLayout,
+    ) -> Option<(Arc<dyn MissingGlyphSink>, Vec<MissingGlyph>)> {
+        let sink = self.missing_glyph_sink.as_ref()?;
+        let missing_text_indices = layout
+            .runs
+            .iter()
+            .flat_map(|run| run.glyphs.iter())
+            .filter(|glyph| glyph.id == GlyphId(0))
+            .map(|glyph| glyph.index);
+        let missing_glyphs = self.missing_glyphs(text, font_runs, missing_text_indices);
+        (!missing_glyphs.is_empty()).then(|| (sink.clone(), missing_glyphs))
     }
 
     fn missing_glyphs(
@@ -2453,5 +2495,18 @@ mod tests {
         let covers = |_: FontId, _: char| true;
         let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers);
         assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn text_without_font_runs_has_no_glyphs() -> Result<()> {
+        // No font has been requested yet, so there is no font to fall back to either.
+        let text_system = text_system()?;
+        for text in ["abc", "ab\ncd"] {
+            let layout = text_system.layout_line(text, gpui::px(14.), &[]);
+            assert_eq!(layout.len, text.len(), "{text:?}");
+            assert!(layout.runs.is_empty(), "{text:?}");
+            assert_eq!(layout.width, Pixels::ZERO, "{text:?}");
+        }
+        Ok(())
     }
 }

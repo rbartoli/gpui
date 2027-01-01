@@ -4,7 +4,9 @@ use crate::{
     drawable_request::{Acquired, DrawableRequest},
     events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
-    main_thread_marker, ns_string, renderer,
+    main_thread_marker, ns_string,
+    pasteboard::read_external_paths,
+    renderer,
 };
 use anyhow::Result;
 use block2::RcBlock;
@@ -15,9 +17,9 @@ use gpui::{
     KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
-    px, size,
+    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, TextInputConfiguration,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams,
+    WindowVisibility, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -43,12 +45,12 @@ use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSApplication, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBeep, NSButton, NSColor, NSDragOperation, NSDraggingContext,
     NSDraggingImageComponent, NSDraggingImageComponentIconKey, NSDraggingItem,
-    NSEventModifierFlags, NSEventType, NSPasteboardWriting, NSRequestUserAttentionType, NSScreen,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewLayerContentsPlacement,
-    NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSWindow, NSWindowAnimationBehavior, NSWindowButton,
-    NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask,
-    NSWindowTitleVisibility, NSWorkspace,
+    NSEventModifierFlags, NSEventType, NSPasteboard, NSPasteboardWriting,
+    NSRequestUserAttentionType, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSViewLayerContentsPlacement, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
+    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
@@ -58,14 +60,12 @@ use objc2_foundation::{
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
 use raw_window_handle as rwh;
-use smallvec::SmallVec;
 use std::{
     cell::Cell,
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
     os::unix::ffi::OsStrExt,
-    path::PathBuf,
     ptr::{self, NonNull},
     rc::{Rc, Weak},
     sync::{
@@ -1911,6 +1911,10 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().input_handler.take()
     }
 
+    // `NSTextInputClient` has no equivalent. AppKit's `NSTextInputTraits` belong
+    // to `NSTextCheckingClient`, which GPUI's view doesn't implement.
+    fn set_text_input_configuration(&mut self, _configuration: TextInputConfiguration) {}
+
     fn prompt(
         &self,
         level: PromptLevel,
@@ -3155,6 +3159,25 @@ fn should_send_key_to_ime_first(
     }
 }
 
+/// The text a keyboard layout types with Control+Option, which native text
+/// views insert when no shortcut takes the press.
+fn control_option_text(keystroke: &Keystroke) -> Option<&str> {
+    let Modifiers {
+        control,
+        alt,
+        platform,
+        function,
+        shift: _,
+    } = keystroke.modifiers;
+    if !control || !alt || platform || function {
+        return None;
+    }
+    keystroke
+        .key_char
+        .as_deref()
+        .filter(|text| !text.chars().any(char::is_control))
+}
+
 extern "C" fn handle_key_event(
     this: &AnyObject,
     native_event: *mut AnyObject,
@@ -3253,6 +3276,18 @@ extern "C" fn handle_key_event(
                 if handled == Some(Bool::YES) {
                     return Bool::YES;
                 }
+            }
+
+            // AppKit offers Control+Option presses as key equivalents first, and
+            // the key down that follows is ignored above, so insert the text a
+            // layout types with them here.
+            if let Some(text) = control_option_text(&key_down_event.keystroke)
+                && with_input_handler(this, |input_handler| {
+                    input_handler.replace_text_in_range(None, text)
+                })
+                .is_some()
+            {
+                return Bool::YES;
             }
 
             // Don't send key equivalents to the input handler if there are key modifiers other
@@ -3708,7 +3743,7 @@ fn report_display_change(window_state: &Rc<Mutex<MacWindowState>>) {
 }
 
 extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *mut AnyObject) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let lock = window_state.lock();
     let is_active = lock.native_window().isKeyWindow();
@@ -3888,7 +3923,7 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
 }
 
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     if let Some(mut callback) = lock.request_frame_callback.take() {
@@ -3936,7 +3971,7 @@ extern "C" fn step(view: *mut c_void) {
 }
 
 fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let mut lock = window_state.lock();
     let FrameSource::View(frames) = &lock.frame_source else {
         return;
@@ -3974,7 +4009,7 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
 /// for the next `CADisplayLink` tick, as long as GPUI has not already presented
 /// since the previous tick.
 fn draw_after_input(this: &AnyObject) {
-    let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
+    let signal_at = PlatformFrameSignal::capture(gpui::Instant::now);
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     let FrameSource::View(view_link) = &lock.frame_source else {
@@ -4124,23 +4159,36 @@ extern "C" fn attributed_substring_for_proposed_range(
     actual_range: *mut NSRange,
 ) -> *mut AnyObject {
     with_input_handler(this, |input_handler| {
-        let range = range.to_range()?;
-        if range.is_empty() {
-            return None;
-        }
-        let mut adjusted: Option<Range<usize>> = None;
-
-        let selected_text = input_handler.text_for_range(range.clone(), &mut adjusted)?;
-        if let Some(adjusted) = adjusted
-            && adjusted != range
-        {
-            unsafe { actual_range.write(NSRange::from(adjusted)) };
-        }
-        let string = NSAttributedString::from_nsstring(&NSString::from_str(&selected_text));
-        Some(Retained::autorelease_ptr(string).cast())
+        attributed_substring_for_range(range, actual_range, |range, adjusted| {
+            input_handler.text_for_range(range, adjusted)
+        })
     })
     .flatten()
     .unwrap_or(ptr::null_mut::<AnyObject>())
+}
+
+fn attributed_substring_for_range(
+    range: NSRange,
+    actual_range: *mut NSRange,
+    text_for_range: impl FnOnce(Range<usize>, &mut Option<Range<usize>>) -> Option<String>,
+) -> Option<*mut AnyObject> {
+    let range = range.to_range()?;
+    if range.is_empty() {
+        return None;
+    }
+    let mut adjusted: Option<Range<usize>> = None;
+
+    let selected_text = text_for_range(range.clone(), &mut adjusted)?;
+    if let Some(adjusted) = adjusted
+        && adjusted != range
+        && !actual_range.is_null()
+    {
+        // SAFETY: AppKit passes either null or a valid, writable `NSRange` out-pointer
+        // for `actualRange`, and `actual_range` was just checked to be non-null.
+        unsafe { actual_range.write(NSRange::from(adjusted)) };
+    }
+    let string = NSAttributedString::from_nsstring(&NSString::from_str(&selected_text));
+    Some(Retained::autorelease_ptr(string).cast())
 }
 
 // We ignore which selector it asks us to do because the user may have
@@ -4286,22 +4334,12 @@ extern "C" fn perform_drag_operation(
 }
 
 fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPaths> {
-    let mut paths = SmallVec::new();
-    let pasteboard: *mut AnyObject = unsafe { msg_send![dragging_info, draggingPasteboard] };
-    if pasteboard.is_null() {
-        return None;
-    }
-    #[expect(
-        deprecated,
-        reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
-    )]
-    let filenames: *mut NSArray<NSString> =
-        unsafe { msg_send![pasteboard, propertyListForType: NSFilenamesPboardType] };
-    let filenames = unsafe { filenames.as_ref() }?;
-    for file in filenames {
-        paths.push(PathBuf::from(file.to_string()))
-    }
-    Some(ExternalPaths(paths))
+    // SAFETY: AppKit passes a live NSDraggingInfo, whose `draggingPasteboard` takes no
+    // arguments and returns an NSPasteboard. `Option` handles an unexpected null.
+    let pasteboard: Option<Retained<NSPasteboard>> =
+        unsafe { msg_send![dragging_info, draggingPasteboard] };
+    let pasteboard = pasteboard?;
+    read_external_paths(&pasteboard)
 }
 
 extern "C" fn conclude_drag_operation(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4757,5 +4795,86 @@ mod tests {
                 .expect("test screen description ivar")
                 .load::<*mut AnyObject>(screen)
         }
+    }
+
+    #[test]
+    fn attributed_substring_handles_null_and_non_null_actual_range() {
+        autoreleasepool(|_| {
+            let substring = attributed_substring_for_range(
+                NSRange {
+                    location: 0,
+                    length: 5,
+                },
+                ptr::null_mut(),
+                |range, adjusted| {
+                    assert_eq!(range, 0..5);
+                    *adjusted = Some(1..4);
+                    Some("ell".to_owned())
+                },
+            )
+            .expect("expected attributed substring");
+            // SAFETY: `attributed_substring_for_range` returns an autoreleased
+            // `NSAttributedString` alive for the enclosing autorelease pool.
+            let text = unsafe {
+                let string: *mut AnyObject = msg_send![substring, string];
+                string.to_str().to_owned()
+            };
+            assert_eq!(text, "ell");
+
+            let mut actual_range = NSRange {
+                location: 0,
+                length: 0,
+            };
+            let substring = attributed_substring_for_range(
+                NSRange {
+                    location: 0,
+                    length: 5,
+                },
+                &mut actual_range,
+                |range, adjusted| {
+                    assert_eq!(range, 0..5);
+                    *adjusted = Some(1..4);
+                    Some("ell".to_owned())
+                },
+            )
+            .expect("expected attributed substring");
+            // SAFETY: `attributed_substring_for_range` returns an autoreleased
+            // `NSAttributedString` alive for the enclosing autorelease pool.
+            let text = unsafe {
+                let string: *mut AnyObject = msg_send![substring, string];
+                string.to_str().to_owned()
+            };
+            assert_eq!(text, "ell");
+            assert_eq!(
+                actual_range,
+                NSRange {
+                    location: 1,
+                    length: 3,
+                }
+            );
+
+            let mut untouched_range = NSRange {
+                location: 99,
+                length: 7,
+            };
+            assert!(
+                attributed_substring_for_range(
+                    NSRange {
+                        location: usize::MAX,
+                        length: 1,
+                    },
+                    &mut untouched_range,
+                    |_, _| panic!("overflowing range must not query input handler"),
+                )
+                .is_none()
+            );
+            assert_eq!(
+                untouched_range,
+                NSRange {
+                    location: 99,
+                    length: 7,
+                }
+            );
+        });
     }
 }

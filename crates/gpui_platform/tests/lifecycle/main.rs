@@ -7,8 +7,11 @@ cfg_select! {
     any(target_os = "macos", target_os = "windows",
         all(any(target_os = "linux", target_os = "freebsd", target_os = "illumos"), not(target_env = "ohos"))) => {
         use gpui_platform::application;
+        mod awaiters;
+        mod busy_quit;
         #[path = "../desktop/mod.rs"]
         mod desktop;
+        mod foreground;
         mod headless;
         mod shutdown;
 
