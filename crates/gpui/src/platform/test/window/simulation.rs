@@ -159,7 +159,7 @@ impl TestWindow {
     #[cfg(test)]
     pub(crate) fn simulate_move_under_still_pointer(&self, origin: Point<Pixels>) {
         let bounds = {
-            let mut state = self.0.lock();
+            let mut state = self.state.borrow_mut();
             let from = state.bounds.origin;
             let pointer = state.mouse_position;
             state.mouse_position = Point::new(
@@ -175,22 +175,15 @@ impl TestWindow {
     /// it as a move, as X11 and Wayland do.
     #[cfg(test)]
     pub(crate) fn simulate_maximize_reported_as_move(&self, maximized: bool) {
-        let callback = {
-            let mut state = self.0.lock();
-            state.is_maximized = maximized;
-            state.moved_callback.take()
-        };
-        if let Some(mut callback) = callback {
-            callback();
-            self.0.lock().moved_callback.get_or_insert(callback);
-        }
+        self.state.borrow_mut().is_maximized = maximized;
+        self.with_callback(|state| &mut state.moved_callback, |callback| callback());
     }
 
     /// Changes the window decorations without notifying the application, as
     /// X11 does when only the window's tiled edges change.
     #[cfg(test)]
     pub(crate) fn simulate_unannounced_decorations_change(&self, decorations: Decorations) {
-        self.0.lock().decorations = decorations;
+        self.state.borrow_mut().decorations = decorations;
     }
 
     /// Returns how many times [`PlatformWindow::draw`] has been called on this window.
